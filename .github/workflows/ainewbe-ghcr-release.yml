@@ -1,0 +1,313 @@
+name: AINewbe GHCR Multi-Arch Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - '!nightly*'
+      - '!*nightly*'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref (tag, branch, or commit SHA) to build; defaults to current ref'
+        required: false
+        type: string
+        default: ''
+      image_tag:
+        description: 'Custom Docker image tag (must not be "latest"; leave empty to auto-derive)'
+        required: false
+        type: string
+        default: ''
+      update_latest:
+        description: 'Also update the :latest multi-arch tag (defaults to false)'
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: ainewbe-ghcr-release-${{ github.ref }}-${{ inputs.image_tag || '' }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    if: github.repository == 'AINewbe/new-api'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      image_name: ${{ steps.meta.outputs.image_name }}
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      version: ${{ steps.meta.outputs.version }}
+      sha: ${{ steps.meta.outputs.sha }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      update_latest: ${{ steps.meta.outputs.update_latest }}
+
+    steps:
+      - name: Check out target ref
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
+      - name: Resolve image name, tag, and VERSION
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
+          INPUT_UPDATE_LATEST: ${{ inputs.update_latest }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_NAME="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            RAW_TAG="${GITHUB_REF#refs/tags/}"
+            IMAGE_TAG="$RAW_TAG"
+            VERSION="$RAW_TAG"
+            if [[ "${RAW_TAG,,}" =~ -(alpha|beta|rc|dev|preview)([.-]|$) ]]; then
+              UPDATE_LATEST="false"
+            else
+              UPDATE_LATEST="true"
+            fi
+          else
+            if [[ "$INPUT_UPDATE_LATEST" == "true" ]]; then
+              UPDATE_LATEST="true"
+            else
+              UPDATE_LATEST="false"
+            fi
+
+            if [[ -n "$INPUT_IMAGE_TAG" ]]; then
+              IMAGE_TAG="$INPUT_IMAGE_TAG"
+              VERSION="$INPUT_IMAGE_TAG"
+            elif [[ -n "$INPUT_REF" ]] && git rev-parse --verify --quiet "refs/tags/${INPUT_REF}" >/dev/null; then
+              IMAGE_TAG="$INPUT_REF"
+              VERSION="$INPUT_REF"
+            elif [[ -z "$INPUT_REF" && "$GITHUB_REF" == refs/tags/* ]]; then
+              RAW_TAG="${GITHUB_REF#refs/tags/}"
+              IMAGE_TAG="$RAW_TAG"
+              VERSION="$RAW_TAG"
+            else
+              REF_LABEL="${INPUT_REF:-$GITHUB_REF_NAME}"
+              SAFE_PREFIX="$(printf '%s' "$REF_LABEL" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_.-]+/-/g; s/^[.-]+//; s/[.-]+$//')"
+              SAFE_PREFIX="${SAFE_PREFIX:0:80}"
+              SAFE_PREFIX="$(printf '%s' "$SAFE_PREFIX" | sed -E 's/[.-]+$//')"
+              if [[ -z "$SAFE_PREFIX" ]]; then
+                SAFE_PREFIX="build"
+              fi
+              IMAGE_TAG="${SAFE_PREFIX}-$(date -u +'%Y%m%d')-${SHORT_SHA}"
+              VERSION="$IMAGE_TAG"
+            fi
+          fi
+
+          if [[ "$IMAGE_TAG" == "latest" ]]; then
+            echo "::error::Primary image_tag must not be 'latest'. Provide a versioned tag and set update_latest=true instead."
+            exit 1
+          fi
+
+          if [[ ! "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,119}$ ]]; then
+            echo "::error::Invalid Docker image tag '$IMAGE_TAG' (must match ^[A-Za-z0-9_][A-Za-z0-9._-]{0,119}$)"
+            exit 1
+          fi
+
+          {
+            echo "image_name=$IMAGE_NAME"
+            echo "image_tag=$IMAGE_TAG"
+            echo "version=$VERSION"
+            echo "sha=$SHA"
+            echo "short_sha=$SHORT_SHA"
+            echo "update_latest=$UPDATE_LATEST"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Prepared release: image=${IMAGE_NAME}:${IMAGE_TAG} version=${VERSION} sha=${SHORT_SHA} update_latest=${UPDATE_LATEST}"
+
+  build_single_arch:
+    name: Build & push (${{ matrix.arch }})
+    if: github.repository == 'AINewbe/new-api'
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Check out commit
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 1
+
+      - name: Write VERSION file for Dockerfile
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$BUILD_VERSION" > VERSION
+          if [[ ! -s VERSION ]]; then
+            echo "::error::VERSION file is empty"
+            exit 1
+          fi
+          echo "VERSION=$(cat VERSION) (arch=${BUILD_ARCH})"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4 # v4.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract OCI metadata labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ needs.prepare.outputs.image_name }}
+          labels: |
+            org.opencontainers.image.title=new-api
+            org.opencontainers.image.description=AINewbe multi-arch image for new-api (based on QuantumNous/new-api)
+            org.opencontainers.image.url=https://github.com/AINewbe/new-api
+            org.opencontainers.image.source=https://github.com/AINewbe/new-api
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+
+      - name: Build & push single-arch image
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ${{ needs.prepare.outputs.image_name }}:${{ needs.prepare.outputs.image_tag }}-${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=ainewbe-ghcr-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=ainewbe-ghcr-${{ matrix.arch }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Write single-arch summary
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image_name }}
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_ARCH: ${{ matrix.arch }}
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### GHCR Image (${BUILD_ARCH})"
+            echo ""
+            echo "- **Image**: \`${IMAGE_NAME}:${IMAGE_TAG}-${BUILD_ARCH}\`"
+            echo "- **Version**: \`${BUILD_VERSION}\`"
+            echo "- **Digest**: \`${BUILD_DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  create_manifests:
+    name: Create & publish multi-arch manifests
+    if: github.repository == 'AINewbe/new-api'
+    needs: [prepare, build_single_arch]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4 # v4.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create & push multi-arch manifest (versioned)
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image_name }}
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.title=new-api" \
+            --annotation "index:org.opencontainers.image.description=AINewbe multi-arch image for new-api (based on QuantumNous/new-api)" \
+            --annotation "index:org.opencontainers.image.url=https://github.com/AINewbe/new-api" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/AINewbe/new-api" \
+            --annotation "index:org.opencontainers.image.version=${BUILD_VERSION}" \
+            --annotation "index:org.opencontainers.image.revision=${BUILD_SHA}" \
+            --annotation "index:org.opencontainers.image.licenses=AGPL-3.0-or-later" \
+            -t "${IMAGE_NAME}:${IMAGE_TAG}" \
+            "${IMAGE_NAME}:${IMAGE_TAG}-amd64" \
+            "${IMAGE_NAME}:${IMAGE_TAG}-arm64"
+
+      - name: Create & push multi-arch manifest (latest)
+        if: needs.prepare.outputs.update_latest == 'true'
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image_name }}
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.title=new-api" \
+            --annotation "index:org.opencontainers.image.description=AINewbe multi-arch image for new-api (based on QuantumNous/new-api)" \
+            --annotation "index:org.opencontainers.image.url=https://github.com/AINewbe/new-api" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/AINewbe/new-api" \
+            --annotation "index:org.opencontainers.image.version=${BUILD_VERSION}" \
+            --annotation "index:org.opencontainers.image.revision=${BUILD_SHA}" \
+            --annotation "index:org.opencontainers.image.licenses=AGPL-3.0-or-later" \
+            -t "${IMAGE_NAME}:latest" \
+            "${IMAGE_NAME}:${IMAGE_TAG}-amd64" \
+            "${IMAGE_NAME}:${IMAGE_TAG}-arm64"
+
+      - name: Write multi-arch manifest summary
+        env:
+          IMAGE_NAME: ${{ needs.prepare.outputs.image_name }}
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_SHA: ${{ needs.prepare.outputs.sha }}
+          UPDATE_LATEST: ${{ needs.prepare.outputs.update_latest }}
+        run: |
+          set -euo pipefail
+          MANIFEST_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_NAME}:${IMAGE_TAG}")"
+          {
+            echo "### AINewbe GHCR Multi-Arch Release"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Primary Image | \`${IMAGE_NAME}:${IMAGE_TAG}\` |"
+            echo "| Manifest Digest | \`${MANIFEST_DIGEST}\` |"
+            echo "| Immutable Ref | \`${IMAGE_NAME}@${MANIFEST_DIGEST}\` |"
+            echo "| Version | \`${BUILD_VERSION}\` |"
+            echo "| Git Commit | \`${BUILD_SHA}\` |"
+            echo "| Updated \`:latest\` | \`${UPDATE_LATEST}\` |"
+            if [[ "$UPDATE_LATEST" == "true" ]]; then
+              echo "| Latest Image | \`${IMAGE_NAME}:latest\` |"
+            fi
+            echo ""
+            echo "#### Multi-arch Manifest Inspect (\`${IMAGE_NAME}:${IMAGE_TAG}\`)"
+            echo '```text'
+            docker buildx imagetools inspect "${IMAGE_NAME}:${IMAGE_TAG}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

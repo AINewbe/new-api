@@ -1,0 +1,34 @@
+# AINewbe new-api Caddy Reverse Proxy Example
+#
+# Replace <gateway-domain> with your real HTTPS domain before use.
+# Caddy automatically provisions TLS certificates and forwards Host,
+# X-Forwarded-For, X-Forwarded-Proto, and WebSocket upgrades.
+
+<gateway-domain> {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+
+	# Aligns with new-api default MAX_REQUEST_BODY_MB=128
+	request_body {
+		max_size 128MB
+	}
+
+	reverse_proxy 127.0.0.1:3000 {
+		# Flush immediately for LLM SSE / streaming responses
+		flush_interval -1
+
+		header_up Host {http.request.host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+
+		transport http {
+			dial_timeout 30s
+			response_header_timeout 600s
+			read_timeout 600s
+			write_timeout 600s
+		}
+	}
+}
